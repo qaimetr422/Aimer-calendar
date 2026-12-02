@@ -1,140 +1,120 @@
-#!/usr/bin/env python3
-"""Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
-
-import json
-import re
-from datetime import datetime, timezone
-from pathlib import Path
-from time import sleep
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-
-
-PROJECT = Path(__file__).resolve().parents[1]
-CALENDAR = PROJECT / "site" / "aimer.ics"
-if not CALENDAR.is_file():
-    CALENDAR = PROJECT / "aimer.ics"
-TIMELINE = "https://api.fxtwitter.com/2/profile/Aimer_and_staff/statuses"
-UID_SUFFIX = "@fxtwitter.com"
-UTC_FORMAT = "%Y%m%dT%H%M%SZ"
-
-
-def fetch_page(cursor):
-    params = {"count": 20}
-    if cursor:
-        params["cursor"] = cursor
-    request = Request(
-        f"{TIMELINE}?{urlencode(params)}",
-        headers={"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"},
-    )
-
-    for attempt in range(3):
-        try:
-            with urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except (URLError, TimeoutError) as error:
-            if attempt == 2 or (
-                isinstance(error, HTTPError) and error.code < 500 and error.code != 429
-            ):
-                raise
-            sleep(2 ** attempt)
-
-
-def fetch_new_posts(existing_ids):
-    posts = {}
-    cursor = None
-    seen_cursors = set()
-
-    while True:
-        page = fetch_page(cursor)
-        if page.get("code") != 200 or not isinstance(page.get("results"), list):
-            raise ValueError("Unexpected FxTwitter timeline response")
-
-        page_ids = []
-        for post in page["results"]:
-            post_id = post["id"]
-            if not re.fullmatch(r"[0-9]+", post_id):
-                raise ValueError("Invalid FxTwitter post ID")
-            page_ids.append(post_id)
-            if post_id not in existing_ids:
-                posts.setdefault(post_id, post)
-
-        next_cursor = page["cursor"]["bottom"]
-        # A pinned item can appear first even if the rest of the page is new.
-        timeline_ids = page_ids if cursor else page_ids[1:]
-        if not existing_ids or not next_cursor or not page_ids:
-            return posts.values()
-        if existing_ids.intersection(timeline_ids):
-            return posts.values()
-        if next_cursor in seen_cursors:
-            raise ValueError("FxTwitter returned a repeated cursor")
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
+    text = URL.sub("", unicodedata.normalize("NFKC", text))
+    if CANCEL.search(text):
+        return []
+    categories = [cat for cat, pattern in CATEGORIES.items() if re.search(pattern, text, re.I)]
+    if not categories:
+        return []
+    entries = {}
+    previous = ""
+    for line in re.split(r"[。\n]+", text):
+        line = line.strip()
+        if not line:
+            continue
+        context = previous
+        previous = line
+        dates = list(DATE.finditer(line))
+        # 「明日11月14日」 names one date. Prefer the explicit date.
+        for m in RELATIVE.finditer(line):
+            if not DATE.match(line, m.end()):
+                dates.append(m)
+        dates.sort(key=lambda m: m.start())
+        if not dates:
+            continue
+        scope = line
+        if not ACTION.search(line) and dates[0].start() <= 1:
+            scope = context + " " + line
+        if not ACTION.search(scope) or re.search(r"発送|休演|掲載いただ", line):
+            continue
+        cat = next((c for c in categories if re.search(CATEGORIES[c], scope, re.I)), categories[0])
+        for i, match in enumerate(dates):
+            if match.re is RELATIVE:
+                day = posted + timedelta(days=OFFSETS[match[0]])
+            else:
+                day, _ = resolve(match, posted)
+            if day is None:
+                continue
+            tail = line[match.end():dates[i+1].start() if i+1 < len(dates) else len(line)]
+            clock = CLOCK.match(tail)
+            if re.match(r"\s*(?:\([^)]*\))?\s*(?:開催|の追加公演|東京国際フォーラム)", tail):
+                continue
+            role = "公开" if cat == "音乐公开" else "开始"
+            if END.search(tail) or (len(dates) == 1 and END.search(line[:match.start()])):
+                role = "截止"
+            if i and re.search(r"[~〜～]|から", line[dates[i-1].end():match.start()]):
+                role = "截止"
+            when = "DTSTART;VALUE=DATE:" + day.strftime("%Y%m%d")
+            if clock:
+                hour = int(clock[1])
+                minute = int(clock[2] or clock[3] or (30 if "半" in clock[0] else 0))
+                if hour > 24 or minute >= 60 or (hour == 24 and minute):
+                    continue
+                dt = datetime.combine(day, datetime.min.time(), JST) + timedelta(hours=hour, minutes=minute)
+                when = "DTSTART:" + dt.astimezone(timezone.utc).strftime(UTC_FORMAT)
+            key = (cat, role, day, when)
+            entries[key] = line
+    timed = {key[:3] for key in entries if key[3].startswith("DTSTART:")}
+    return [(cat, role, when, line) for (cat, role, day, when), line in entries.items()
+            if when.startswith("DTSTART:") or (cat, role, day) not in timed]
 
 
-def escape_text(value):
-    value = value.replace("\r\n", "\n").replace("\r", "\n")
-    value = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", value)
-    return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+def events(post_id, text, published, url, stamp):
+    lines = []
+    for index, (category, role, start, title) in enumerate(schedule(text, published.astimezone(JST).date())):
+        key = post_id if index == 0 else f"{post_id}-{index+1}"
+        lines.extend(["BEGIN:VEVENT", f"UID:{key}{UID_SUFFIX}", "X-AIMER-PARSED:1",
+                      f"DTSTAMP:{stamp}", "SEQUENCE:1", start,
+                      "SUMMARY:" + esc(f"{category}·{role}｜{title[:95]}"),
+                      "DESCRIPTION:" + esc(text), "URL:" + url, "TRANSP:TRANSPARENT", "END:VEVENT"])
+    return "".join(fold(line) + "\n" for line in lines).replace("\r\n", "\n")
 
 
-def fold_line(line):
-    # iCalendar folds at 75 octets, including the space on continuation lines.
-    parts = []
-    part = bytearray()
-    for character in line:
-        encoded = character.encode("utf-8")
-        if len(part) + len(encoded) > 75:
-            parts.append(bytes(part))
-            part = bytearray(b" ")
-        part.extend(encoded)
-    parts.append(bytes(part))
-    return b"\r\n".join(parts)
-
-
-def event_lines(post, stamp):
-    published = datetime.fromtimestamp(post["created_timestamp"], timezone.utc)
-    handle = post["author"]["screen_name"]
-    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
-        raise ValueError("Invalid FxTwitter post author")
-    url = f"https://fxtwitter.com/{handle}/status/{post['id']}"
-    description = post["text"].strip()
-    details = f"{description}\n\n{url}" if description else url
-    first_line = next(iter(description.splitlines()), "")
-    summary = first_line[:79] + "…" if len(first_line) > 80 else first_line
-    return [
-        "BEGIN:VEVENT",
-        f"UID:{post['id']}{UID_SUFFIX}",
-        f"DTSTAMP:{stamp}",
-        f"DTSTART:{published.strftime(UTC_FORMAT)}",
-        f"SUMMARY:{escape_text(summary or 'Aimer & staff')}",
-        f"DESCRIPTION:{escape_text(details)}",
-        f"URL:{url}",
-        "TRANSP:TRANSPARENT",
-        "END:VEVENT",
-    ]
+def unescape(value):
+    return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m[1].lower() == "n" else m[1], value)
 
 
 def main():
-    calendar = CALENDAR.read_bytes().decode("utf-8")
-    lines = calendar.replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if len(lines) < 2 or lines[0] != "BEGIN:VCALENDAR" or lines[-1] != "END:VCALENDAR":
-        raise ValueError("Expected a VCALENDAR in aimer.ics")
-    existing_ids = set(re.findall(r"^UID:([0-9]+)" + re.escape(UID_SUFFIX) + r"\r?$", calendar, re.M))
-    posts = sorted(fetch_new_posts(existing_ids), key=lambda post: (post["created_timestamp"], post["id"]))
-    if not posts:
-        print("No new posts.")
-        return
-
+    original = CALENDAR.read_text(encoding="utf-8")
+    if not original.startswith("BEGIN:VCALENDAR\n") or not original.endswith("END:VCALENDAR\n"):
+        raise ValueError("Invalid calendar")
     stamp = datetime.now(timezone.utc).strftime(UTC_FORMAT)
-    new_lines = [fold_line(line) for post in posts for line in event_lines(post, stamp)]
-    original_lines = [line.encode("utf-8") for line in lines[:-1]]
-    updated = b"\r\n".join(original_lines + new_lines + [b"END:VCALENDAR", b""])
-    temporary = CALENDAR.with_suffix(".ics.tmp")
-    temporary.write_bytes(updated)
-    temporary.replace(CALENDAR)
-    print(f"Added {len(posts)} posts to aimer.ics.")
+    known = set()
+    unfolded = re.sub(r"\n[ \t]", "", original)
+    anchor = re.search("^" + ANCHOR + "(.*)$", unfolded, re.M)
+    if anchor:
+        known.update(anchor[1].split(","))
+    def migrate(match):
+        block = match[0]
+        fields = dict(line.split(":", 1) for line in re.sub(r"\n[ \t]", "", block).splitlines() if ":" in line)
+        uid = re.fullmatch(r"(\d+)(?:-\d+)?@fxtwitter\.com", fields.get("UID", ""))
+        if not uid:
+            return block
+        known.add(uid[1])
+        if "X-AIMER-PARSED" in fields:
+            return block
+        url = fields["URL"]
+        text = unescape(fields["DESCRIPTION"]).removesuffix("\n\n" + url)
+        published = datetime.strptime(fields["DTSTART"], UTC_FORMAT).replace(tzinfo=timezone.utc)
+        return events(uid[1], text, published, url, stamp)
+
+    content = BLOCK.sub(migrate, original)
+    posts, ids = fetch_new_posts(known)
+    addition = ""
+    for post in posts:
+        handle = post["author"]["screen_name"]
+        if handle.lower() != "aimer_and_staff":
+            continue
+        url = f"https://fxtwitter.com/{handle}/status/{post['id']}"
+        published = datetime.fromtimestamp(post["created_timestamp"], timezone.utc)
+        addition += events(post["id"], post["text"], published, url, stamp)
+    content = re.sub("^" + ANCHOR + r"[^\n]*\n(?:[ \t][^\n]*\n)*", "", content, flags=re.M)
+    marker = fold(ANCHOR + ",".join(ids or (anchor[1].split(",") if anchor else []))).replace("\r\n", "\n")
+    content = content.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\n" + marker + "\n", 1)
+    content = content.removesuffix("END:VCALENDAR\n") + addition + "END:VCALENDAR\n"
+    if content != original:
+        temp = CALENDAR.with_suffix(".ics.tmp")
+        temp.write_bytes(content.replace("\n", "\r\n").encode())
+        temp.replace(CALENDAR)
+    print(f"Calendar contains {content.count('BEGIN:VEVENT')} events.")
 
 
 if __name__ == "__main__":
