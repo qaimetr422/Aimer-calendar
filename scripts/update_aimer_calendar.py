@@ -30,7 +30,7 @@ def fetch_page(cursor):
     )
 
     for attempt in range(3):
-            try:
+        try:
             with urlopen(request, timeout=30) as response:
                 return json.load(response)
         except (URLError, TimeoutError) as error:
