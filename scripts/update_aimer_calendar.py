@@ -1,32 +1,3 @@
-#!/usr/bin/env python3
-"""Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
-
-import json
-import re
-from datetime import datetime, timezone
-from pathlib import Path
-from time import sleep
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-
-
-CALENDAR = Path(__file__).resolve().parents[1] / "aimer.ics"
-TIMELINE = "https://api.fxtwitter.com/2/profile/Aimer_and_staff/statuses"
-UID_SUFFIX = "@fxtwitter.com"
-UTC_FORMAT = "%Y%m%dT%H%M%SZ"
-
-
-def fetch_page(cursor):
-    params = {"count": 20}
-    if cursor:
-        params["cursor"] = cursor
-    request = Request(
-        f"{TIMELINE}?{urlencode(params)}",
-        headers={"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"},
-    )
-
-    for attempt in range(3):
         try:
             with urlopen(request, timeout=30) as response:
                 return json.load(response)
@@ -36,7 +7,6 @@ def fetch_page(cursor):
             ):
                 raise
             sleep(2 ** attempt)
-
 
 
 def fetch_new_posts(existing_ids):
@@ -137,3 +107,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
