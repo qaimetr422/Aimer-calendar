@@ -1,3 +1,99 @@
+#!/usr/bin/env python3
+"""Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
+
+import json
+import re
+import unicodedata
+from build_calendar import DATE, JST, URL, CANCEL, resolve, fold, esc
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from time import sleep
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+CALENDAR = PROJECT / "site" / "aimer.ics"
+if not CALENDAR.is_file():
+    CALENDAR = PROJECT / "aimer.ics"
+TIMELINE = "https://api.fxtwitter.com/2/profile/Aimer_and_staff/statuses"
+UID_SUFFIX = "@fxtwitter.com"
+UTC_FORMAT = "%Y%m%dT%H%M%SZ"
+
+
+def fetch_page(cursor):
+    params = {"count": 20}
+    if cursor:
+        params["cursor"] = cursor
+    request = Request(
+        f"{TIMELINE}?{urlencode(params)}",
+        headers={"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"},
+    )
+
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except (URLError, TimeoutError) as error:
+            if attempt == 2 or (
+                isinstance(error, HTTPError) and error.code < 500 and error.code != 429
+            ):
+                raise
+            sleep(2 ** attempt)
+
+
+def fetch_new_posts(existing_ids):
+    posts = {}
+    cursor = None
+    seen_cursors = set()
+
+    latest_ids = []
+    while True:
+        page = fetch_page(cursor)
+        if page.get("code") != 200 or not isinstance(page.get("results"), list):
+            raise ValueError("Unexpected FxTwitter timeline response")
+
+        page_ids = []
+        for post in page["results"]:
+            post_id = post["id"]
+            if not re.fullmatch(r"[0-9]+", post_id):
+                raise ValueError("Invalid FxTwitter post ID")
+            page_ids.append(post_id)
+            if post_id not in existing_ids:
+                posts.setdefault(post_id, post)
+
+        if cursor is None:
+            latest_ids = page_ids
+        next_cursor = page["cursor"]["bottom"]
+        # A pinned item can appear first even if the rest of the page is new.
+        timeline_ids = page_ids if cursor else page_ids[1:]
+        if not existing_ids or not next_cursor or not page_ids:
+            return posts.values(), latest_ids
+        if existing_ids.intersection(timeline_ids):
+            return posts.values(), latest_ids
+        if next_cursor in seen_cursors:
+            raise ValueError("FxTwitter returned a repeated cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+
+CATEGORIES = {
+    "投稿征集": r"お便り|おたより|メッセージ募集",
+    "演唱会票务": r"チケット|先行受付|先行抽選|最速先行|プレオーダー|一般発売",
+    "周边销售": r"グッズ|MERCH|受注販売|物販",
+    "音乐公开": r"新曲|楽曲|シングル|アルバム|音源|Music Video|ミュージックビデオ|\bMV\b|配信リリース",
+}
+ACTION = re.compile(r"受付|応募|申込|募集|先行|抽選|締切|締め切|販売|発売|受注|予約|公開|リリース|配信|解禁|期間|まで")
+END = re.compile(r"まで|締[め]?切|終了|〆切")
+RELATIVE = re.compile(r"明後日|明日|本日|今日")
+OFFSETS = {"本日": 0, "今日": 0, "明日": 1, "明後日": 2}
+CLOCK = re.compile(r"\s*(?:\([月火水木金土日祝曜・]+\))?\s*(?:の)?\s*(\d{1,2})(?::(\d{2})|時(?:(\d{1,2})分|半)?)")
+ANCHOR = "X-AIMER-TIMELINE-IDS:"
+BLOCK = re.compile(r"^BEGIN:VEVENT\n.*?^END:VEVENT\n", re.M | re.S)
+
+
+def schedule(text, posted):
     text = URL.sub("", unicodedata.normalize("NFKC", text))
     if CANCEL.search(text):
         return []
