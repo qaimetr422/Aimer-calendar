@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from announcement_events import announcements
 """Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
 
 import json
@@ -154,15 +155,39 @@ def schedule(text, posted):
 
 
 def events(post_id, text, published, url, stamp):
-    lines = []
-    for index, (category, role, start, title) in enumerate(schedule(text, published.astimezone(JST).date())):
-        key = post_id if index == 0 else f"{post_id}-{index+1}"
-        lines.extend(["BEGIN:VEVENT", f"UID:{key}{UID_SUFFIX}", "X-AIMER-PARSED:1",
-                      f"DTSTAMP:{stamp}", "SEQUENCE:1", start,
-                      "SUMMARY:" + esc(f"{category}·{role}｜{title[:95]}"),
-                      "DESCRIPTION:" + esc(text), "URL:" + url, "TRANSP:TRANSPARENT", "END:VEVENT"])
-    return "".join(fold(line) + "\n" for line in lines).replace("\r\n", "\n")
+    posted = published.astimezone(JST).date()
+    additions, handled = announcements(text, posted)
 
+    # 已被新规则识别的日期行交给新规则，其余行仍走原有的票务、周边和征集规则。
+    remaining = "\n".join(
+        line for line in re.split(r"[。\n]+", text)
+        if unicodedata.normalize("NFKC", line).strip() not in handled
+    )
+    records = [
+        (category, role, start, title, "", "")
+        for category, role, start, title in schedule(remaining, posted)
+    ]
+    records.extend(additions)
+
+    lines = []
+    for index, (category, role, start, title, venue, watch) in enumerate(records):
+        key = post_id if index == 0 else f"{post_id}-{index + 1}"
+        description = f"{text}\n\n原帖：{url}" if watch else text
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{key}{UID_SUFFIX}",
+            "X-AIMER-PARSED:1",
+            f"DTSTAMP:{stamp}",
+            "SEQUENCE:1",
+            start,
+            "SUMMARY:" + esc(f"{category}·{role}｜{title[:95]}"),
+            "DESCRIPTION:" + esc(description),
+        ])
+        if venue:
+            lines.append("LOCATION:" + esc(venue))
+        lines.extend(["URL:" + (watch or url), "TRANSP:TRANSPARENT", "END:VEVENT"])
+
+    return "".join(fold(line) + "\n" for line in lines).replace("\r\n", "\n")
 
 def unescape(value):
     return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m[1].lower() == "n" else m[1], value)
