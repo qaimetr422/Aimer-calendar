@@ -27,21 +27,25 @@ def fetch_page(cursor):
     params = {"count": 20}
     if cursor:
         params["cursor"] = cursor
-    request = Request(
-        f"{TIMELINE}?{urlencode(params)}",
-        headers={"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"},
-    )
-
+    page = "next page" if cursor else "first page"
+    headers = {"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"}
     for attempt in range(3):
+        query = urlencode(params)
+        request = Request(f"{TIMELINE}?{query}" if query else TIMELINE, headers=headers)
         try:
             with urlopen(request, timeout=30) as response:
                 return json.load(response)
         except (URLError, TimeoutError) as error:
-            if attempt == 2 or (
-                isinstance(error, HTTPError) and error.code < 500 and error.code != 429
-            ):
-                raise
-            sleep(2 ** attempt)
+            if isinstance(error, HTTPError):
+                if error.code not in (404, 429) and error.code < 500:
+                    raise
+                if error.code == 404:
+                    # The endpoint also accepts its default page size. Keep the cursor.
+                    params.pop("count", None)
+            if attempt == 2:
+                raise RuntimeError(f"FxTwitter {page} failed after 3 attempts: {error}") from error
+            print(f"FxTwitter {page}: {error}. Retrying...", flush=True)
+            sleep(2 ** (attempt + 1))
 
 
 def fetch_new_posts(existing_ids):
