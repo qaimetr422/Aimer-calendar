@@ -20,7 +20,11 @@ https://raw.githubusercontent.com/qaimetr422/Aimer-calendar/main/site/aimer.ics
 
 北京时间每月单数日 00:13 计划运行。FxTwitter 临时错误或首屏为空时，定时任务每次失败后等待 2 分钟，最多重试 4 次。抓取脚本限时 9 分钟，整个任务限时 10 分钟。
 
-仅通过 FxTwitter 获取官方账号公告，识别先着票务、NIGHT OWLS 会员直播、线上演唱会、直播票务和回放期限。升级后首次自动重读最近 5 页（受接口可用范围限制）。在 Actions → Update Aimer calendar → Run workflow 中可指定 pages 为 1 至 50 重新解析历史推文，0 为正常增量更新。保留已有事件，按推文、类型、动作和时间去重。
+仅通过 FxTwitter 获取官方账号公告，识别先着票务、NIGHT OWLS 会员直播、线上演唱会、直播票务和回放期限。升级后首次自动重读最近 5 页（受接口可用范围限制）。在 Actions → Update Aimer calendar → Run workflow 中可指定 pages 为 1 至 50 重新解析历史推文，0 为正常增量更新。历史补抓和增量更新使用相同的去重规则。
+
+- 按日本当地日期、活动类型和动作分组，结合活动名、专属标签、公告详情页或观看链接识别同一活动。单凭同一天不会合并。
+- 同场活动优先采用明确的开演时间，补充地点和观看链接时沿用已有 UID。不同时间、不同场地、不同场次和不同售票阶段分别保留。开始、截止、演出和回放也分别记录。
+- 过滤周边、开票提醒或回顾中顺带提到的演出日期。公告缺少可核对的名称或多场活动难以区分时，可能仍会保留多条记录。
 
 
 脚本通过 FxTwitter 读取账号时间线。没有历史记录时请求最近一页（20 条）；之后根据已记录的帖子 ID 翻页，补抓新帖。历史日程会保留。脚本将结果写回同一个 ICS 文件，工作流仅在文件有变化时提交。订阅端的刷新时间取决于日历应用。
@@ -31,6 +35,7 @@ https://raw.githubusercontent.com/qaimetr422/Aimer-calendar/main/site/aimer.ics
 | --- | --- |
 | `.github/workflows/main.yml` | 定时和手动更新，提交有变化的日历 |
 | `scripts/update_aimer_calendar.py` | 抓取 FxTwitter、解析公告、更新 ICS |
+| `scripts/event_merge.py` | 跨推文匹配、补充日程信息与去重 |
 | `site/aimer.ics` | 当前订阅文件，内含历史日程和增量抓取记录 |
 | `site/_headers` | 将 site 目录部署到支持此配置的静态托管服务时使用 |
 | `scripts/build_calendar.py` | 共用的日期和 ICS 函数，以及可独立运行的 RSS 生成工具 |

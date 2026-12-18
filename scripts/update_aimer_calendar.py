@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-from announcement_events import announcements
-"""Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
+"""Update the existing iCalendar feed from @Aimer_and_staff announcements."""
 
 import os
 import json
 import re
 import unicodedata
-from build_calendar import DATE, JST, URL, CANCEL, resolve, fold, esc
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import sleep, monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+from announcement_events import announcements
+from build_calendar import DATE, JST, URL, CANCEL, resolve, fold, esc
+from event_merge import BLOCK, reconcile
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -105,7 +107,6 @@ RELATIVE = re.compile(r"明後日|明日|本日|今日")
 OFFSETS = {"本日": 0, "今日": 0, "明日": 1, "明後日": 2}
 CLOCK = re.compile(r"\s*(?:\([月火水木金土日祝曜・]+\))?\s*(?:の)?\s*(\d{1,2})(?::(\d{2})|時(?:(\d{1,2})分|半)?)")
 ANCHOR = "X-AIMER-TIMELINE-IDS:"
-BLOCK = re.compile(r"^BEGIN:VEVENT\n.*?^END:VEVENT\n", re.M | re.S)
 
 
 def schedule(text, posted):
@@ -244,39 +245,18 @@ def main():
         raise ValueError("Empty FxTwitter timeline")
     if marker_v2 not in content:
         content = content.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\n" + marker_v2, 1)
-    existing = {}
-    for block in BLOCK.findall(content):
-        uid = re.search(r"^UID:(\d+)(?:-\d+)?@fxtwitter\.com$", block, re.M)
-        if uid:
-            existing.setdefault(uid[1], []).append(block)
-    addition = ""
+    additions = []
     for post in posts:
         handle = post["author"]["screen_name"]
         if handle.lower() != "aimer_and_staff":
             continue
         url = f"https://fxtwitter.com/{handle}/status/{post['id']}"
         published = datetime.fromtimestamp(post["created_timestamp"], timezone.utc)
-        fresh = events(post["id"], post["text"], published, url, stamp)
-        old = existing.get(post["id"], [])
-        for block in BLOCK.findall(fresh):
-            def identity(event):
-                return (re.search(r"^DTSTART.*$", event, re.M)[0],
-                        re.search(r"^SUMMARY:([^｜\n]+)", event, re.M)[1])
-            if any(identity(block) == identity(prev) for prev in old):
-                continue
-            index = 1
-            while True:
-                key = post["id"] + (f"-{index}" if index > 1 else "")
-                if not any(f"UID:{key}{UID_SUFFIX}\n" in prev for prev in old):
-                    break
-                index += 1
-            block = re.sub(r"^UID:.*$", f"UID:{key}{UID_SUFFIX}", block, flags=re.M)
-            old.append(block)
-            addition += block
+        additions.append(events(post["id"], post["text"], published, url, stamp))
     content = re.sub("^" + ANCHOR + r"[^\n]*\n(?:[ \t][^\n]*\n)*", "", content, flags=re.M)
     marker = fold(ANCHOR + ",".join(ids or (anchor[1].split(",") if anchor else []))).replace("\r\n", "\n")
     content = content.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\n" + marker + "\n", 1)
-    content = content.removesuffix("END:VCALENDAR\n") + addition + "END:VCALENDAR\n"
+    content = reconcile(content, stamp, "".join(additions))
     if content != original:
         temp = CALENDAR.with_suffix(".ics.tmp")
         temp.write_bytes(content.replace("\n", "\r\n").encode())
