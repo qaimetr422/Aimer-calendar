@@ -18,7 +18,10 @@ https://raw.githubusercontent.com/qaimetr422/Aimer-calendar/main/site/aimer.ics
 
 ## 自动更新
 
-GitHub Actions 在每月单数日结束时运行，即北京时间 24:00（UTC 当天 16:00）。例如 12 月 3 日的更新安排在北京时间 12 月 4 日零点。也可在 **Actions → Update Aimer calendar → Run workflow** 手动运行。
+北京时间每月单数日 00:13 计划运行。FxTwitter 临时错误或首屏为空时，定时任务每次失败后等待 2 分钟，最多重试 4 次。抓取脚本限时 9 分钟，整个任务限时 10 分钟。
+
+仅通过 FxTwitter 获取官方账号公告，识别先着票务、NIGHT OWLS 会员直播、线上演唱会、直播票务和回放期限。升级后首次自动重读最近 5 页（受接口可用范围限制）。在 Actions → Update Aimer calendar → Run workflow 中可指定 pages 为 1 至 50 重新解析历史推文，0 为正常增量更新。保留已有事件，按推文、类型、动作和时间去重。
+
 
 脚本通过 FxTwitter 读取账号时间线。没有历史记录时请求最近一页（20 条）；之后根据已记录的帖子 ID 翻页，补抓新帖。历史日程会保留。脚本将结果写回同一个 ICS 文件，工作流仅在文件有变化时提交。订阅端的刷新时间取决于日历应用。
 

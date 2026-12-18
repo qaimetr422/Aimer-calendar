@@ -2,13 +2,14 @@
 from announcement_events import announcements
 """Append recent @Aimer_and_staff posts to the existing iCalendar feed."""
 
+import os
 import json
 import re
 import unicodedata
 from build_calendar import DATE, JST, URL, CANCEL, resolve, fold, esc
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from time import sleep
+from time import sleep, monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -23,39 +24,46 @@ UID_SUFFIX = "@fxtwitter.com"
 UTC_FORMAT = "%Y%m%dT%H%M%SZ"
 
 
-def fetch_page(cursor):
+def fetch_page(cursor, deadline=None):
     params = {"count": 20}
     if cursor:
         params["cursor"] = cursor
     page = "next page" if cursor else "first page"
     headers = {"Accept": "application/json", "User-Agent": "AimerCalendar/1.0"}
-    for attempt in range(3):
+    attempts = 5 if deadline is not None else 3
+    for attempt in range(attempts):
         query = urlencode(params)
         request = Request(f"{TIMELINE}?{query}" if query else TIMELINE, headers=headers)
         try:
             with urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except (URLError, TimeoutError) as error:
+                data = json.load(response)
+                if deadline is not None and (not isinstance(data, dict) or data.get("code") != 200
+                        or not isinstance(data.get("results"), list) or (not cursor and not data["results"])):
+                    raise ValueError("Invalid or empty FxTwitter response")
+                return data
+        except (URLError, OSError, ValueError) as error:
             if isinstance(error, HTTPError):
                 if error.code not in (404, 429) and error.code < 500:
                     raise
                 if error.code == 404:
                     # The endpoint also accepts its default page size. Keep the cursor.
                     params.pop("count", None)
-            if attempt == 2:
-                raise RuntimeError(f"FxTwitter {page} failed after 3 attempts: {error}") from error
-            print(f"FxTwitter {page}: {error}. Retrying...", flush=True)
-            sleep(2 ** (attempt + 1))
+            delay = 120 if deadline is not None else 2 ** (attempt + 1)
+            if attempt + 1 == attempts or (deadline is not None and monotonic() + delay + 30 >= deadline):
+                raise RuntimeError(f"FxTwitter {page} failed after {attempt + 1} attempts: {error}") from error
+            print(f"FxTwitter {page}: {error}. Retrying in {delay}s...", flush=True)
+            sleep(delay)
 
 
-def fetch_new_posts(existing_ids):
+def fetch_new_posts(existing_ids, pages=0):
+    deadline = monotonic() + 535 if os.getenv("GITHUB_EVENT_NAME") == "schedule" else None
     posts = {}
     cursor = None
     seen_cursors = set()
 
     latest_ids = []
     while True:
-        page = fetch_page(cursor)
+        page = fetch_page(cursor, deadline)
         if page.get("code") != 200 or not isinstance(page.get("results"), list):
             raise ValueError("Unexpected FxTwitter timeline response")
 
@@ -65,7 +73,7 @@ def fetch_new_posts(existing_ids):
             if not re.fullmatch(r"[0-9]+", post_id):
                 raise ValueError("Invalid FxTwitter post ID")
             page_ids.append(post_id)
-            if post_id not in existing_ids:
+            if pages or post_id not in existing_ids:
                 posts.setdefault(post_id, post)
 
         if cursor is None:
@@ -73,9 +81,9 @@ def fetch_new_posts(existing_ids):
         next_cursor = page["cursor"]["bottom"]
         # A pinned item can appear first even if the rest of the page is new.
         timeline_ids = page_ids if cursor else page_ids[1:]
-        if not existing_ids or not next_cursor or not page_ids:
+        if not next_cursor or not page_ids or (pages and len(seen_cursors)+1 >= pages):
             return posts.values(), latest_ids
-        if existing_ids.intersection(timeline_ids):
+        if not pages and (not existing_ids or existing_ids.intersection(timeline_ids)):
             return posts.values(), latest_ids
         if next_cursor in seen_cursors:
             raise ValueError("FxTwitter returned a repeated cursor")
@@ -85,11 +93,13 @@ def fetch_new_posts(existing_ids):
 
 CATEGORIES = {
     "投稿征集": r"お便り|おたより|メッセージ募集",
-    "演唱会票务": r"チケット|先行受付|先行抽選|最速先行|プレオーダー|一般発売",
+    "直播票务": r"視聴チケット|配信チケット|視聴券|オンラインチケット",
+    "直播回放": r"アーカイブ|見逃し",
+    "演唱会票务": r"先着|会員受付|追加販売|チケット|先行受付|先行抽選|最速先行|プレオーダー|一般発売",
     "周边销售": r"グッズ|MERCH|受注販売|物販",
     "音乐公开": r"新曲|楽曲|シングル|アルバム|音源|Music Video|ミュージックビデオ|\bMV\b|配信リリース",
 }
-ACTION = re.compile(r"受付|応募|申込|募集|先行|抽選|締切|締め切|販売|発売|受注|予約|公開|リリース|配信|解禁|期間|まで")
+ACTION = re.compile(r"先着|アーカイブ|見逃し|視聴券|チケット|受付|応募|申込|募集|先行|抽選|締切|締め切|販売|発売|受注|予約|公開|リリース|配信|解禁|期間|まで")
 END = re.compile(r"まで|締[め]?切|終了|〆切")
 RELATIVE = re.compile(r"明後日|明日|本日|今日")
 OFFSETS = {"本日": 0, "今日": 0, "明日": 1, "明後日": 2}
@@ -107,12 +117,14 @@ def schedule(text, posted):
         return []
     entries = {}
     previous = ""
+    active = categories[0]
     for line in re.split(r"[。\n]+", text):
         line = line.strip()
         if not line:
             continue
         context = previous
         previous = line
+        active = next((c for c in categories if re.search(CATEGORIES[c], line, re.I)), active)
         dates = list(DATE.finditer(line))
         # 「明日11月14日」 names one date. Prefer the explicit date.
         for m in RELATIVE.finditer(line):
@@ -126,7 +138,7 @@ def schedule(text, posted):
             scope = context + " " + line
         if not ACTION.search(scope) or re.search(r"発送|休演|掲載いただ", line):
             continue
-        cat = next((c for c in categories if re.search(CATEGORIES[c], scope, re.I)), categories[0])
+        cat = active
         for i, match in enumerate(dates):
             if match.re is RELATIVE:
                 day = posted + timedelta(days=OFFSETS[match[0]])
@@ -139,9 +151,9 @@ def schedule(text, posted):
             if re.match(r"\s*(?:\([^)]*\))?\s*(?:開催|の追加公演|東京国際フォーラム)", tail):
                 continue
             role = "公开" if cat == "音乐公开" else "开始"
-            if END.search(tail) or (len(dates) == 1 and END.search(line[:match.start()])):
+            if (i == len(dates)-1 and END.search(tail)) or (len(dates) == 1 and END.search(line[:match.start()])):
                 role = "截止"
-            if i and re.search(r"[~〜～]|から", line[dates[i-1].end():match.start()]):
+            if i and re.search(r"[~〜～]|から|より", line[dates[i-1].end():match.start()]):
                 role = "截止"
             when = "DTSTART;VALUE=DATE:" + day.strftime("%Y%m%d")
             if clock:
@@ -222,7 +234,21 @@ def main():
         return events(uid[1], text, published, url, stamp)
 
     content = BLOCK.sub(migrate, original)
-    posts, ids = fetch_new_posts(known)
+    # Revisit recent pages once after the parser upgrade, or on manual request.
+    marker_v2 = "X-AIMER-RULES:2\n"
+    pages = int(os.getenv("BACKFILL_PAGES") or 0)
+    if marker_v2 not in content:
+        pages = max(pages, 5)
+    posts, ids = fetch_new_posts(known, min(50, max(0, pages)))
+    if not ids:
+        raise ValueError("Empty FxTwitter timeline")
+    if marker_v2 not in content:
+        content = content.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\n" + marker_v2, 1)
+    existing = {}
+    for block in BLOCK.findall(content):
+        uid = re.search(r"^UID:(\d+)(?:-\d+)?@fxtwitter\.com$", block, re.M)
+        if uid:
+            existing.setdefault(uid[1], []).append(block)
     addition = ""
     for post in posts:
         handle = post["author"]["screen_name"]
@@ -230,7 +256,23 @@ def main():
             continue
         url = f"https://fxtwitter.com/{handle}/status/{post['id']}"
         published = datetime.fromtimestamp(post["created_timestamp"], timezone.utc)
-        addition += events(post["id"], post["text"], published, url, stamp)
+        fresh = events(post["id"], post["text"], published, url, stamp)
+        old = existing.get(post["id"], [])
+        for block in BLOCK.findall(fresh):
+            def identity(event):
+                return (re.search(r"^DTSTART.*$", event, re.M)[0],
+                        re.search(r"^SUMMARY:([^｜\n]+)", event, re.M)[1])
+            if any(identity(block) == identity(prev) for prev in old):
+                continue
+            index = 1
+            while True:
+                key = post["id"] + (f"-{index}" if index > 1 else "")
+                if not any(f"UID:{key}{UID_SUFFIX}\n" in prev for prev in old):
+                    break
+                index += 1
+            block = re.sub(r"^UID:.*$", f"UID:{key}{UID_SUFFIX}", block, flags=re.M)
+            old.append(block)
+            addition += block
     content = re.sub("^" + ANCHOR + r"[^\n]*\n(?:[ \t][^\n]*\n)*", "", content, flags=re.M)
     marker = fold(ANCHOR + ",".join(ids or (anchor[1].split(",") if anchor else []))).replace("\r\n", "\n")
     content = content.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\n" + marker + "\n", 1)

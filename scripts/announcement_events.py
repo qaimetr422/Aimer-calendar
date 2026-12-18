@@ -7,10 +7,10 @@ from urllib.parse import urlsplit
 from build_calendar import CANCEL, DATE, JST, resolve
 
 SHOW = re.compile(r"ツアー|コンサート|追加公演|公演(?:日|情報|概要)?|開演|ワンマンライブ|ライブ開催|\b(?:live|concert|tour)\b", re.I)
-STREAM = re.compile(r"生配信|生放送|ライブ配信|配信ライブ|配信日時|配信番組|YouTube\s*Live|インスタライブ|オンラインライブ", re.I)
+STREAM = re.compile(r"オンライン(?:コンサート|公演|ライヴ)|配信コンサート|ライブ映像配信|全編配信|プレミア公開|独占配信|限定配信|(?:NIGHT\s*OWLS|FC|会員)(?:限定)?\s*(?:ライブ)?配信|Instagram\s*Live|TikTok\s*Live|生配信|生放送|ライブ配信|配信ライブ|配信日時|配信番組|YouTube\s*Live|インスタライブ|オンラインライブ", re.I)
 MUSIC = re.compile(r"新曲|楽曲|シングル|アルバム|音源|配信リリース|ミュージックビデオ|Music Video|MV|new single|digital single", re.I)
 RELEASE = re.compile(r"発売|公開|リリース|配信|解禁|release", re.I)
-OTHER = re.compile(r"チケット|先行|抽選|受付|物販|グッズ|受注|募集|締切|お便り|発送|アーカイブ|見逃し")
+OTHER = re.compile(r"チケット|視聴券|先着|先行|抽選|受付|物販|グッズ|受注|募集|締切|お便り|発送|アーカイブ|見逃し")
 REL = re.compile(r"明後日|明日|本日|今日")
 TIME = r"(?<!\d)(\d{1,2})(?::(\d{2})|時(?:(\d{1,2})分|半)?)(?!\d)"
 CLOCK = re.compile(TIME)
@@ -67,7 +67,7 @@ def watch_url(lines):
 
 
 def clauses(text):
-    return [part.strip() for part in re.split(r"[。\n]+|[、；;]\s*(?=チケット|先行受付|グッズ|新曲|生配信|公演日)", text) if part.strip()]
+    return [part.strip() for part in re.split(r"[。\n]+|[、；;]\s*(?=チケット|視聴券|先着|先行受付|グッズ|新曲|生配信|公演日)", text) if part.strip()]
 
 
 def announcements(text, posted):
@@ -83,6 +83,11 @@ def announcements(text, posted):
     handled = set()
     for index, line in enumerate(lines):
         kind = category(line)
+        if kind == "直播":
+            if re.search(r"NIGHT\s*OWLS|FC限定|会員限定", text, re.I):
+                kind = "会员直播"
+            elif re.search(r"コンサート|公演|オンラインライ[ブヴ]|ライブ配信|配信ライブ|concert", text, re.I):
+                kind = "线上演唱会"
         if OTHER.search(line):
             context = None
             continue
@@ -120,11 +125,11 @@ def announcements(text, posted):
         start = start_field(day, clock_text)
         if not start:
             continue
-        url = watch_url(raw[index:end]) if kind == "直播" else ""
-        if kind == "直播" and not url and len(found) == 1:
+        url = watch_url(raw[index:end]) if kind in ("直播", "会员直播", "线上演唱会") else ""
+        if kind in ("直播", "会员直播", "线上演唱会") and not url and len(found) == 1:
             url = watch_url(raw)
         title = lines[index] if heading == lines[index] else heading + "｜" + lines[index]
-        entry = (kind, {"演唱会":"举办", "直播":"开播", "音乐公开":"公开"}[kind], start, title, venue, url)
+        entry = (kind, {"演唱会":"举办", "会员直播":"开播", "线上演唱会":"开播", "直播":"开播", "音乐公开":"公开"}[kind], start, title, venue, url)
         if entry not in entries:
             entries.append(entry)
         handled.add(index)
